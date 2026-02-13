@@ -1,0 +1,55 @@
+
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    
+    // Check if user is signed in
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    // Check if user is a KW Admin
+    // In production, we would use custom claims (request.auth.token.admin == true)
+    // For this build, we rely on email patterns and a whitelist
+    function isKWAdmin() {
+      return isSignedIn() && (
+        request.auth.token.email.matches('.*admin.*@kw\\.com') ||
+        request.auth.token.email == 'leadership@kw.com' ||
+        request.auth.token.email == 'mca@kw.com' ||
+        request.auth.token.email == 'techchair@kw.com' ||
+        request.auth.token.email == 'jason.murdy@kw.com'
+      );
+    }
+
+    // Events: Anyone can see the calendar, only admins can manage it
+    match /events/{eventId} {
+      allow read: if true;
+      allow create, update, delete: if isKWAdmin();
+    }
+
+    // On-Demand: Anyone can view recordings catalog (consistent with calendar), 
+    // but only admins can manage entries
+    match /on_demand/{sessionId} {
+      allow read: if true;
+      allow create, update, delete: if isKWAdmin();
+    }
+
+    // Feeds: Necessary for aggregating external sources into the master view
+    match /feeds/{feedId} {
+      allow read: if true;
+      allow create, update, delete: if isKWAdmin();
+    }
+    
+    // Market Centers: Public read for sync association, Admin write
+    match /market_centers/{mcId} {
+      allow read: if true;
+      allow create, update, delete: if isKWAdmin();
+    }
+
+    // User profiles: Users can only manage their own data
+    match /users/{userId} {
+      allow read, write: if isSignedIn() && request.auth.uid == userId;
+    }
+  }
+}

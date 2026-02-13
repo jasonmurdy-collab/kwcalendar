@@ -1,0 +1,8 @@
+{
+  "name": "KW TrainingConnect",
+  "description": "A high-end unified training and event calendar for real estate professionals, featuring multiple view modes, an on-demand library, and AI-powered event management.",
+  "requestFramePermissions": [
+    "camera",
+    "microphone"
+  ]
+}
