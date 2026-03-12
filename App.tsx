@@ -1,7 +1,7 @@
 
 import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { onAuthStateChanged, signOut } from "firebase/auth";
-import { doc, getDoc, setDoc, updateDoc, deleteDoc, serverTimestamp, collection, onSnapshot, query, orderBy, Timestamp } from "firebase/firestore";
+import { doc, getDoc, setDoc, updateDoc, deleteDoc, serverTimestamp, collection, onSnapshot, query, orderBy, Timestamp, arrayUnion, arrayRemove } from "firebase/firestore";
 import { auth, db } from './services/firebase';
 import Layout from './components/Layout';
 import CalendarGrid from './components/CalendarGrid';
@@ -9,22 +9,66 @@ import AdminDashboard from './components/AdminDashboard';
 import OnDemandLibrary from './components/OnDemandLibrary';
 import LoginModal from './components/LoginModal';
 import SyncModal from './components/SyncModal';
-import { ViewMode, TrainingEvent, User, UserRole, CalendarFeed, EventCategory } from './types';
+import AdvancedFilterModal from './components/AdvancedFilterModal';
+import { uploadThumbnail } from './services/storageService';
+import { ViewMode, TrainingEvent, User, UserRole, CalendarFeed, EventCategory, SystemSettings, FilterState, Instructor, MarketCenter } from './types';
 import { INSTRUCTORS } from './constants';
 import { generateGoogleCalendarUrl, downloadIcsFile } from './services/calendarExport';
-import { isAdmin, canViewAdminDashboard } from './services/permissions';
+import { isAdmin, canViewAdminDashboard, isSuperAdmin, isMCAdmin } from './services/permissions';
 import { syncExternalFeed } from './services/calendarSyncService';
 
 const SYNC_INTERVAL_MS = 30 * 60 * 1000; // 30 minutes
+const CACHE_KEY_LOCAL = 'kw_local_events_cache_v2';
+const CACHE_KEY_SYNCED = 'kw_synced_events_cache_v2';
+const SYNC_META_KEY = 'kw_last_sync_meta';
+
+const DEFAULT_COLORS: Record<string, string> = {
+  [EventCategory.LEAD_GEN]: '#e21d24',
+  [EventCategory.TECHNOLOGY]: '#212121',
+  [EventCategory.LUXURY]: '#d97706',
+  [EventCategory.COMMERCIAL]: '#2563eb',
+  [EventCategory.OFFICE_MEETING]: '#64748b',
+  [EventCategory.NETWORKING]: '#9333ea',
+  [EventCategory.SYNCED]: '#3b82f6'
+};
 
 const App: React.FC = () => {
   const [activeView, setActiveView] = useState<ViewMode>(ViewMode.MONTH);
   const [currentDate, setCurrentDate] = useState<Date>(new Date());
-  const [localEvents, setLocalEvents] = useState<TrainingEvent[]>([]);
-  const [syncedEvents, setSyncedEvents] = useState<TrainingEvent[]>([]);
-  const [authorizedFeeds, setAuthorizedFeeds] = useState<CalendarFeed[]>([]);
   
-  // Filtering State
+  // Helper to revive dates from JSON
+  const reviveEvents = (jsonStr: string | null): TrainingEvent[] => {
+    if (!jsonStr) return [];
+    try {
+      return JSON.parse(jsonStr).map((e: any) => ({
+        ...e,
+        start: new Date(e.start),
+        end: new Date(e.end)
+      }));
+    } catch (e) {
+      console.error("Cache revival error", e);
+      return [];
+    }
+  };
+
+  // 1. Initialize localEvents from cache
+  const [localEvents, setLocalEvents] = useState<TrainingEvent[]>(() => reviveEvents(localStorage.getItem(CACHE_KEY_LOCAL)));
+  
+  // 2. Initialize syncedEvents from cache
+  const [syncedEvents, setSyncedEvents] = useState<TrainingEvent[]>(() => reviveEvents(localStorage.getItem(CACHE_KEY_SYNCED)));
+
+  const [marketCenters, setMarketCenters] = useState<MarketCenter[]>([]);
+  const [authorizedFeeds, setAuthorizedFeeds] = useState<CalendarFeed[]>([]);
+  const [categoryColors, setCategoryColors] = useState<Record<string, string>>(DEFAULT_COLORS);
+  
+  const [searchQuery, setSearchQuery] = useState('');
+  const [showFilterModal, setShowFilterModal] = useState(false);
+  const [advancedFilters, setAdvancedFilters] = useState<FilterState>({
+    instructorIds: [],
+    marketCenterIds: [],
+    format: 'all'
+  });
+  
   const [selectedCategories, setSelectedCategories] = useState<string[]>([
     EventCategory.LEAD_GEN,
     EventCategory.TECHNOLOGY,
@@ -35,7 +79,6 @@ const App: React.FC = () => {
     EventCategory.SYNCED
   ]);
 
-  // Selection & Editing State
   const [selectedEvent, setSelectedEvent] = useState<TrainingEvent | null>(null);
   const [isEditing, setIsEditing] = useState(false);
   const [editForm, setEditForm] = useState<Partial<TrainingEvent>>({});
@@ -46,93 +89,149 @@ const App: React.FC = () => {
   const [showExportOptions, setShowExportOptions] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [isSyncing, setIsSyncing] = useState(false);
-  const [lastSyncedAt, setLastSyncedAt] = useState<Date | null>(null);
+  const [isConnectingFirestore, setIsConnectingFirestore] = useState(true);
+  
+  const isSyncingRef = useRef(false);
+  const [lastSyncedAt, setLastSyncedAt] = useState<Date | null>(() => {
+    const meta = localStorage.getItem(SYNC_META_KEY);
+    return meta ? new Date(meta) : null;
+  });
+  const [currentTheme, setCurrentTheme] = useState<'modern' | 'editorial'>('editorial');
+  const [showMySchedule, setShowMySchedule] = useState(false);
 
   const feedsRef = useRef<CalendarFeed[]>([]);
 
-  // --- Duplicate Detection & Merging ---
-  const filteredEvents = useMemo(() => {
-    // 1. Merge Lists: Prioritize Local events over Synced
-    const merged: TrainingEvent[] = [...localEvents];
+  // --- Duplicate Detection & Merging & Filtering ---
+  const { filteredEvents, uniqueInstructors } = useMemo(() => {
+    let merged: TrainingEvent[] = [...localEvents];
     const signatures = new Set<string>();
 
-    // Add local event signatures (Title + Start Time)
     localEvents.forEach(e => {
-        signatures.add(`${e.title.toLowerCase().trim()}|${e.start.getTime()}`);
+        signatures.add(e.id);
+        signatures.add(`${(e.title || '').toLowerCase().trim()}|${e.start?.getTime()}`);
     });
 
-    // Add Synced events ONLY if they don't match an existing signature
     syncedEvents.forEach(e => {
-        const sig = `${e.title.toLowerCase().trim()}|${e.start.getTime()}`;
-        if (!signatures.has(sig)) {
+        const sig = `${(e.title || '').toLowerCase().trim()}|${e.start?.getTime()}`;
+        if (!signatures.has(e.id) && !signatures.has(sig)) {
+            signatures.add(e.id);
             signatures.add(sig);
             merged.push(e);
         }
     });
 
-    // 2. Apply Category Filters
-    return merged.filter(e => {
-        // If event is strictly SYNCED category, check if SYNCED is selected.
-        // If auto-categorized (e.g. Technology), check if TECHNOLOGY is selected.
-        return selectedCategories.includes(e.category) || 
-               (e.category === EventCategory.SYNCED && selectedCategories.includes('Synced'));
+    const instructorMap = new Map<string, Instructor>();
+    merged.forEach(e => {
+       if (e.instructor && e.instructor.id) {
+          instructorMap.set(e.instructor.id, e.instructor);
+       }
     });
-  }, [localEvents, syncedEvents, selectedCategories]);
+    const instructors = Array.from(instructorMap.values());
 
-  // 1. Auth & User Profile Persistence
+    if (searchQuery) {
+        const lowerQ = searchQuery.toLowerCase();
+        merged = merged.filter(e => 
+            (e.title || '').toLowerCase().includes(lowerQ) || 
+            (e.description || '').toLowerCase().includes(lowerQ) ||
+            (e.instructor?.name || '').toLowerCase().includes(lowerQ)
+        );
+    }
+
+    merged = merged.filter(e => {
+        const cat = e.category || EventCategory.LEAD_GEN;
+        return selectedCategories.includes(cat) || 
+               (cat === EventCategory.SYNCED && selectedCategories.includes('Synced'));
+    });
+
+    if (advancedFilters.format === 'virtual') {
+       merged = merged.filter(e => e.isVirtual);
+    } else if (advancedFilters.format === 'in-person') {
+       merged = merged.filter(e => !e.isVirtual);
+    }
+
+    if (advancedFilters.instructorIds.length > 0) {
+       merged = merged.filter(e => e.instructor && advancedFilters.instructorIds.includes(e.instructor.id));
+    }
+
+    if (advancedFilters.marketCenterIds.length > 0) {
+       merged = merged.filter(e => e.marketCenterId && advancedFilters.marketCenterIds.includes(e.marketCenterId));
+    }
+
+    if (showMySchedule && currentUser) {
+       merged = merged.filter(e => e.attendees?.includes(currentUser.id));
+    }
+
+    return { filteredEvents: merged, uniqueInstructors: instructors };
+  }, [localEvents, syncedEvents, selectedCategories, searchQuery, advancedFilters, showMySchedule, currentUser]);
+
+  const featuredEvent = useMemo(() => {
+    return filteredEvents.find(e => e.category === EventCategory.MASTERY) || filteredEvents[0];
+  }, [filteredEvents]);
+
+  const shortlistEvents = useMemo(() => {
+    return filteredEvents.slice(1, 4);
+  }, [filteredEvents]);
+
+  const focusEvent = useMemo(() => {
+    return filteredEvents.find(e => e.category === EventCategory.TECHNOLOGY) || filteredEvents[4] || filteredEvents[1];
+  }, [filteredEvents]);
+
+  const instructors = useMemo(() => {
+    return uniqueInstructors.slice(0, 4);
+  }, [uniqueInstructors]);
+
+  // Auth Listener
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (firebaseUser) => {
       if (firebaseUser) {
-        const tempUser: User = {
+        let tempUser: User = {
           id: firebaseUser.uid,
           name: firebaseUser.displayName || firebaseUser.email?.split('@')[0] || 'Agent',
           email: firebaseUser.email || '',
-          role: UserRole.GUEST
+          role: UserRole.AGENT
         };
-
-        const userRole = isAdmin(tempUser) ? UserRole.ADMIN : UserRole.GUEST;
-        const finalizedUser = {
-          ...tempUser,
-          role: userRole,
-          avatar: firebaseUser.photoURL || undefined
-        };
-
-        setCurrentUser(finalizedUser);
 
         try {
           const userDocRef = doc(db, 'users', firebaseUser.uid);
-          const userSnapshot = await getDoc(userDocRef);
-
-          if (!userSnapshot.exists()) {
-            await setDoc(userDocRef, {
-              name: finalizedUser.name,
-              email: finalizedUser.email,
-              role: finalizedUser.role,
-              lastLogin: serverTimestamp(),
-              createdAt: serverTimestamp()
-            });
-          } else {
-            await setDoc(userDocRef, {
-              lastLogin: serverTimestamp(),
-              role: finalizedUser.role
-            }, { merge: true });
+          const userDoc = await getDoc(userDocRef);
+          
+          if (userDoc.exists()) {
+            const data = userDoc.data();
+            tempUser = {
+              ...tempUser,
+              role: data.role || tempUser.role,
+              marketCenterId: data.marketCenterId
+            };
           }
-        } catch (err) {
-          console.error("Firestore User Sync Error:", err);
+
+          const userRole = isSuperAdmin(tempUser) ? UserRole.SUPER_ADMIN : (isMCAdmin(tempUser) ? UserRole.MC_ADMIN : tempUser.role);
+          const finalizedUser = { ...tempUser, role: userRole, avatar: firebaseUser.photoURL || undefined };
+          setCurrentUser(finalizedUser);
+
+          await setDoc(userDocRef, {
+            name: finalizedUser.name,
+            email: finalizedUser.email,
+            role: finalizedUser.role,
+            lastLogin: serverTimestamp()
+          }, { merge: true });
+        } catch (err) { 
+          console.error("Firestore User Sync Error:", err); 
+          // Fallback if firestore fails
+          const userRole = isSuperAdmin(tempUser) ? UserRole.SUPER_ADMIN : (isMCAdmin(tempUser) ? UserRole.MC_ADMIN : UserRole.AGENT);
+          setCurrentUser({ ...tempUser, role: userRole, avatar: firebaseUser.photoURL || undefined });
         }
       } else {
         setCurrentUser(null);
       }
     });
-
     return () => unsubscribe();
   }, []);
 
-  // 2. Data Subscriptions
+  // Real-time Firestore Listeners with Caching
   useEffect(() => {
     const eventsQuery = query(collection(db, 'events'), orderBy('start', 'asc'));
     const unsubEvents = onSnapshot(eventsQuery, (snapshot) => {
-      const fetchedEvents = snapshot.docs.map(doc => {
+      let fetchedEvents = snapshot.docs.map(doc => {
         const data = doc.data();
         return {
           ...data,
@@ -141,257 +240,592 @@ const App: React.FC = () => {
           end: data.end instanceof Timestamp ? data.end.toDate() : new Date(data.end),
         } as TrainingEvent;
       });
+      
+      // Filter events: Show global events (no MC ID) AND events matching the user's MC ID
+      if (currentUser && isSuperAdmin(currentUser)) {
+        // Super Admins see everything, do not filter
+      } else if (currentUser && currentUser.marketCenterId) {
+        fetchedEvents = fetchedEvents.filter(e => !e.marketCenterId || e.marketCenterId === currentUser.marketCenterId);
+      } else {
+        // Guests and users without MC assigned just show global events
+        fetchedEvents = fetchedEvents.filter(e => !e.marketCenterId);
+      }
+      
       setLocalEvents(fetchedEvents);
+      setIsConnectingFirestore(false);
+      
+      // Update local storage cache
+      localStorage.setItem(CACHE_KEY_LOCAL, JSON.stringify(fetchedEvents));
     }, (error) => {
       console.error("Firestore Events Error:", error);
-      if (auth.currentUser) {
-        setErrorMessage("Unable to load live events. Database access restricted.");
-      }
+      setIsConnectingFirestore(false);
     });
 
     const feedsQuery = query(collection(db, 'feeds'), orderBy('createdAt', 'desc'));
     const unsubFeeds = onSnapshot(feedsQuery, (snapshot) => {
-      const feeds = snapshot.docs.map(doc => ({
-        ...doc.data(),
-        id: doc.id
-      } as CalendarFeed));
+      const feeds = snapshot.docs.map(doc => ({ ...doc.data(), id: doc.id } as CalendarFeed));
       setAuthorizedFeeds(feeds);
       feedsRef.current = feeds; 
     });
 
-    return () => { unsubEvents(); unsubFeeds(); };
-  }, []);
+    const mcQuery = query(collection(db, 'market_centers'), orderBy('name', 'asc'));
+    const unsubMC = onSnapshot(mcQuery, (snapshot) => {
+      const mcs = snapshot.docs.map(doc => ({ ...doc.data(), id: doc.id } as MarketCenter));
+      setMarketCenters(mcs);
+    });
 
-  // 3. Sync Logic (Manual & Background)
+    const unsubSettings = onSnapshot(doc(db, 'settings', 'global'), (doc) => {
+        if (doc.exists()) {
+            const data = doc.data() as SystemSettings;
+            if (data.categoryColors) setCategoryColors(prev => ({...prev, ...data.categoryColors}));
+            if (data.currentThemeId) setCurrentTheme(data.currentThemeId);
+        }
+    });
+
+    return () => { unsubEvents(); unsubFeeds(); unsubSettings(); };
+  }, [currentUser]);
+
+  useEffect(() => {
+    if (currentTheme === 'editorial') document.body.setAttribute('data-theme', 'editorial');
+    else document.body.removeAttribute('data-theme');
+  }, [currentTheme]);
+
+  // Sync Engine
   const handleSyncAllFeeds = useCallback(async () => {
-    if (isSyncing) return;
-    
+    if (isSyncingRef.current) return;
     const feedsToSync = feedsRef.current;
     if (feedsToSync.length === 0) return;
 
+    isSyncingRef.current = true;
     setIsSyncing(true);
     
     try {
-      const newSyncedEvents: TrainingEvent[] = [];
-      let successCount = 0;
-      
-      for (const feed of feedsToSync) {
-        try {
-          const feedEvents = await syncExternalFeed(feed.id, feed.url);
-          newSyncedEvents.push(...feedEvents);
-          successCount++;
-        } catch (feedErr) {
-          console.warn(`[SyncEngine] Failed to sync feed ${feed.name}:`, feedErr);
-        }
-      }
-      
-      setSyncedEvents(newSyncedEvents);
-      setLastSyncedAt(new Date());
-      
-      if (successCount < feedsToSync.length) {
-         setErrorMessage("Some feeds could not be synced. Check the feed URLs.");
-      }
+      const syncPromises = feedsToSync.map(feed => 
+        syncExternalFeed(feed.id, feed.url).catch(() => [] as TrainingEvent[])
+      );
 
+      const results = await Promise.all(syncPromises);
+      const flattenedEvents = results.flat();
+      
+      setSyncedEvents(flattenedEvents);
+      const now = new Date();
+      setLastSyncedAt(now);
+
+      // Persist to Cache
+      localStorage.setItem(CACHE_KEY_SYNCED, JSON.stringify(flattenedEvents));
+      localStorage.setItem(SYNC_META_KEY, now.toISOString());
     } catch (err: any) {
       console.error("[SyncEngine] Sync Error:", err);
-      setErrorMessage(err.message || "Failed to refresh calendar feeds.");
     } finally {
+      isSyncingRef.current = false;
       setIsSyncing(false);
       setShowSync(false);
     }
-  }, [isSyncing]);
+  }, []);
 
   useEffect(() => {
-    const initialSyncTimer = setTimeout(() => {
-      handleSyncAllFeeds();
-    }, 2000);
-
-    const interval = setInterval(() => {
-      handleSyncAllFeeds();
-    }, SYNC_INTERVAL_MS);
-
-    return () => {
-      clearTimeout(initialSyncTimer);
-      clearInterval(interval);
+    let timeoutId: ReturnType<typeof setTimeout>;
+    const scheduleNextSync = () => {
+      timeoutId = setTimeout(async () => {
+        await handleSyncAllFeeds();
+        scheduleNextSync();
+      }, SYNC_INTERVAL_MS);
     };
+    timeoutId = setTimeout(() => { handleSyncAllFeeds().then(() => scheduleNextSync()); }, 1500);
+    return () => clearTimeout(timeoutId);
   }, [handleSyncAllFeeds]);
 
   const handleLogout = async () => {
     try {
       await signOut(auth);
       setActiveView(ViewMode.MONTH);
-      setSyncedEvents([]); 
-    } catch (err) {
-      console.error("Logout error", err);
-    }
+    } catch (err) { console.error("Logout error", err); }
   };
 
   const guardedSetView = (view: ViewMode) => {
-    if (view === ViewMode.ADMIN) {
-      if (canViewAdminDashboard(currentUser)) {
-        setActiveView(ViewMode.ADMIN);
-      } else {
+    if ([ViewMode.ADMIN_SCHEDULE, ViewMode.ADMIN_LIBRARY, ViewMode.ADMIN_FEEDS, ViewMode.ADMIN_MC, ViewMode.ADMIN_USERS, ViewMode.ADMIN_SETTINGS].includes(view)) {
+      if (canViewAdminDashboard(currentUser)) setActiveView(view);
+      else {
         setShowLogin(true);
-        if (currentUser) setErrorMessage("Admin privileges required for Command Console.");
+        if (currentUser) setErrorMessage("Admin privileges required.");
       }
-    } else {
-      setActiveView(view);
-    }
+    } else setActiveView(view);
   };
 
-  // --- Filtering Handlers ---
   const toggleCategoryFilter = (category: string) => {
-    setSelectedCategories(prev => {
-        if (prev.includes(category)) {
-            return prev.filter(c => c !== category);
-        } else {
-            return [...prev, category];
-        }
-    });
+    setSelectedCategories(prev => prev.includes(category) ? prev.filter(c => c !== category) : [...prev, category]);
   };
 
-  // --- Editing Handlers ---
   const toLocalISO = (date: Date) => {
     const offset = date.getTimezoneOffset() * 60000;
     const local = new Date(date.getTime() - offset);
     return local.toISOString().slice(0, 16);
   };
 
-  const startEditing = () => {
-    if (!selectedEvent) return;
-    setEditForm({
-      title: selectedEvent.title,
-      description: selectedEvent.description,
-      category: selectedEvent.category,
-      location: selectedEvent.location,
-      instructor: selectedEvent.instructor,
-      isVirtual: selectedEvent.isVirtual,
-      start: selectedEvent.start,
-      end: selectedEvent.end
-    });
-    setIsEditing(true);
-  };
-
   const handleSaveEdit = async () => {
     if (!selectedEvent || !editForm.title || !editForm.start || !editForm.end) return;
-    
     try {
         const eventRef = doc(db, 'events', selectedEvent.id);
         await updateDoc(eventRef, {
             ...editForm,
-            start: Timestamp.fromDate(new Date(editForm.start)),
-            end: Timestamp.fromDate(new Date(editForm.end))
+            start: Timestamp.fromDate(new Date(editForm.start!)),
+            end: Timestamp.fromDate(new Date(editForm.end!))
         });
-        
-        // Optimistic UI update
-        const updatedEvent = { ...selectedEvent, ...editForm } as TrainingEvent;
-        setSelectedEvent(updatedEvent);
+        setSelectedEvent({ ...selectedEvent, ...editForm } as TrainingEvent);
         setIsEditing(false);
-        setErrorMessage(null); // Clear any errors
-    } catch (err) {
-        console.error("Failed to update event:", err);
-        setErrorMessage("Failed to save changes. Permission denied?");
-    }
+    } catch (err) { setErrorMessage("Failed to save changes."); }
   };
 
   const handleDeleteEvent = async () => {
-      if(!selectedEvent || !confirm("Are you sure you want to permanently delete this event?")) return;
+      if(!selectedEvent || !confirm("Delete this event?")) return;
       try {
           await deleteDoc(doc(db, 'events', selectedEvent.id));
           setSelectedEvent(null);
-          setIsEditing(false);
-      } catch (err) {
-          console.error("Delete failed:", err);
-          setErrorMessage("Failed to delete event.");
-      }
+      } catch (err) { setErrorMessage("Delete failed."); }
   }
+
+  const handleRSVP = async (eventToRSVP?: TrainingEvent) => {
+    const targetEvent = eventToRSVP || selectedEvent;
+    if (!currentUser || !targetEvent) {
+      setShowLogin(true);
+      return;
+    }
+    
+    const isAttending = targetEvent.attendees?.includes(currentUser.id);
+    
+    // Capacity Check
+    if (!isAttending && targetEvent.capacity && targetEvent.capacity > 0) {
+      const currentAttendees = targetEvent.attendees?.length || 0;
+      if (currentAttendees >= targetEvent.capacity) {
+        setErrorMessage("This session is currently full.");
+        return;
+      }
+    }
+
+    if (targetEvent.source === 'synced') {
+      try {
+        const eventRef = doc(db, 'events', targetEvent.id);
+        const eventSnap = await getDoc(eventRef);
+        
+        if (!eventSnap.exists()) {
+          await setDoc(eventRef, {
+            ...targetEvent,
+            start: Timestamp.fromDate(new Date(targetEvent.start)),
+            end: Timestamp.fromDate(new Date(targetEvent.end)),
+            attendees: [currentUser.id]
+          });
+        } else {
+          await updateDoc(eventRef, {
+            attendees: isAttending ? arrayRemove(currentUser.id) : arrayUnion(currentUser.id)
+          });
+        }
+        
+        const updatedEvent = {
+          ...targetEvent,
+          attendees: isAttending 
+            ? (targetEvent.attendees || []).filter(id => id !== currentUser.id)
+            : [...(targetEvent.attendees || []), currentUser.id]
+        };
+
+        if (selectedEvent?.id === targetEvent.id) {
+          setSelectedEvent(updatedEvent);
+        }
+      } catch (err) {
+        console.error("RSVP Error:", err);
+        setErrorMessage("Failed to update RSVP.");
+      }
+    } else {
+      try {
+        const eventRef = doc(db, 'events', targetEvent.id);
+        
+        await updateDoc(eventRef, {
+          attendees: isAttending ? arrayRemove(currentUser.id) : arrayUnion(currentUser.id)
+        });
+        
+        const updatedEvent = {
+          ...targetEvent,
+          attendees: isAttending 
+            ? (targetEvent.attendees || []).filter(id => id !== currentUser.id)
+            : [...(targetEvent.attendees || []), currentUser.id]
+        };
+
+        if (selectedEvent?.id === targetEvent.id) {
+          setSelectedEvent(updatedEvent);
+        }
+      } catch (err) {
+        console.error("RSVP Error:", err);
+        setErrorMessage("Failed to update RSVP.");
+      }
+    }
+  };
+
+  const renderDescriptionWithLinks = (text: string) => {
+    if (!text) return null;
+    const urlRegex = /(https?:\/\/[^\s]+)/g;
+    const parts = text.split(urlRegex);
+    return parts.map((part, i) => urlRegex.test(part) ? (
+      <a key={i} href={part} target="_blank" rel="noopener noreferrer" className="text-primary font-bold underline break-all">{part}</a>
+    ) : part);
+  };
+
+  const isEditorial = currentTheme === 'editorial';
 
   return (
     <Layout 
-      activeView={activeView} 
-      onViewChange={guardedSetView}
-      user={currentUser}
-      onLoginClick={() => setShowLogin(true)}
-      onLogout={handleLogout}
-      onSyncClick={handleSyncAllFeeds}
-      selectedCategories={selectedCategories}
-      onCategoryToggle={toggleCategoryFilter}
+      activeView={activeView} onViewChange={guardedSetView} user={currentUser}
+      onLoginClick={() => setShowLogin(true)} onLogout={handleLogout}
+      onSyncClick={handleSyncAllFeeds} selectedCategories={selectedCategories}
+      onCategoryToggle={toggleCategoryFilter} categoryColors={categoryColors}
+      searchQuery={searchQuery} onSearchChange={setSearchQuery}
+      showMySchedule={showMySchedule} onToggleMySchedule={setShowMySchedule}
+      currentTheme={currentTheme} onThemeChange={setCurrentTheme}
     >
       {showLogin && <LoginModal onClose={() => setShowLogin(false)} onError={setErrorMessage} />}
-      {showSync && (
-        <SyncModal 
-          onClose={() => setShowSync(false)} 
-          onSyncTrigger={handleSyncAllFeeds} 
-          isSyncing={isSyncing}
+      {showFilterModal && (
+        <AdvancedFilterModal 
+           isOpen={showFilterModal} onClose={() => setShowFilterModal(false)}
+           filters={advancedFilters} onFilterChange={setAdvancedFilters}
+           instructors={uniqueInstructors}
+           marketCenters={marketCenters}
         />
       )}
 
-      {errorMessage && (
-        <div className="fixed bottom-8 left-1/2 -translate-x-1/2 z-[200] bg-kw-black text-white px-6 py-4 rounded-2xl shadow-2xl flex items-center gap-4 animate-in slide-in-from-bottom-4 duration-300">
-          <span className="material-icons text-primary">error_outline</span>
-          <p className="text-sm font-bold">{errorMessage}</p>
-          <button onClick={() => setErrorMessage(null)} className="ml-4 opacity-50 hover:opacity-100 transition-opacity">
-            <span className="material-icons text-sm">close</span>
-          </button>
+      {currentTheme === 'editorial' && activeView === ViewMode.MONTH && !showMySchedule && (
+        <div className="bg-white px-4 lg:px-10 pt-8 pb-12">
+          {/* Hero Section */}
+          <div className="grid grid-cols-1 xl:grid-cols-3 gap-12 mb-20">
+            <div className="xl:col-span-2 relative group overflow-hidden">
+              <div className="aspect-[16/9] w-full bg-slate-100 overflow-hidden">
+                <img 
+                  src={featuredEvent?.instructor.avatar || "https://picsum.photos/seed/training/1200/800"} 
+                  className="w-full h-full object-cover transition-transform duration-700 group-hover:scale-105" 
+                  alt="Featured"
+                  referrerPolicy="no-referrer"
+                />
+              </div>
+              <div className="absolute inset-0 bg-gradient-to-t from-black/60 to-transparent" />
+              
+              {/* Featured Event Card */}
+              <div className="absolute top-12 left-12 w-80 bg-white p-8 shadow-2xl animate-slide-up">
+                <div className="bg-primary text-white text-[10px] font-black tracking-[0.2em] px-3 py-1 inline-block mb-6 uppercase">Featured Event</div>
+                <h2 className="text-3xl font-heading font-bold leading-tight mb-4 italic">
+                  {featuredEvent?.title || "Bold Workshop: The Sales Mastery Series"}
+                </h2>
+                <div className="flex items-center gap-4 mb-6">
+                  <img src={featuredEvent?.instructor.avatar} className="w-10 h-10 rounded-full border-2 border-slate-100" alt="" />
+                  <div>
+                    <p className="text-[10px] font-black uppercase tracking-widest">{featuredEvent?.instructor.name}</p>
+                    <p className="text-[10px] text-slate-400 font-bold italic">{featuredEvent?.instructor.role}</p>
+                  </div>
+                </div>
+                <div className="space-y-2 mb-8">
+                  <div className="flex items-center gap-2 text-slate-500">
+                    <span className="material-icons text-sm">schedule</span>
+                    <span className="text-[10px] font-bold uppercase tracking-widest">
+                      {featuredEvent ? new Intl.DateTimeFormat('en-US', { hour: '2-digit', minute: '2-digit' }).format(featuredEvent.start) : '02:00 PM'} — {featuredEvent ? new Intl.DateTimeFormat('en-US', { hour: '2-digit', minute: '2-digit' }).format(featuredEvent.end) : '04:00 PM'}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2 text-slate-500">
+                    <span className="material-icons text-sm">place</span>
+                    <span className="text-[10px] font-bold uppercase tracking-widest truncate">{featuredEvent?.location || "Training Room A / Global Stream"}</span>
+                  </div>
+                </div>
+                <div className="flex gap-2">
+                  <button 
+                    onClick={() => featuredEvent && handleRSVP(featuredEvent)}
+                    className="flex-1 bg-kw-black text-white py-3 text-[10px] font-black uppercase tracking-widest hover:bg-primary transition-colors"
+                  >
+                    Register
+                  </button>
+                  <button 
+                    onClick={() => featuredEvent && setSelectedEvent(featuredEvent)}
+                    className="flex-1 border border-slate-200 py-3 text-[10px] font-black uppercase tracking-widest hover:bg-slate-50 transition-colors"
+                  >
+                    Details
+                  </button>
+                </div>
+              </div>
+
+              <div className="absolute bottom-12 right-12">
+                <button className="w-12 h-12 rounded-full border border-white/40 text-white flex items-center justify-center hover:bg-white hover:text-black transition-all">
+                  <span className="material-icons">arrow_forward</span>
+                </button>
+              </div>
+            </div>
+
+            {/* The Shortlist */}
+            <div className="flex flex-col">
+              <div className="flex items-center justify-between border-b border-black pb-4 mb-8">
+                <h3 className="text-xs font-black uppercase tracking-[0.3em]">The Shortlist</h3>
+              </div>
+              <div className="space-y-12">
+                {shortlistEvents.map((event, idx) => (
+                  <div key={event.id} className="group cursor-pointer" onClick={() => setSelectedEvent(event)}>
+                    <div className="flex items-baseline gap-2 mb-2">
+                      <span className="text-primary font-bold text-[10px] italic">0{idx + 1} /</span>
+                      <span className="text-[10px] font-bold uppercase tracking-widest text-slate-400">{event.category}</span>
+                    </div>
+                    <h4 className="text-xl font-heading font-bold leading-tight group-hover:text-primary transition-colors mb-2">{event.title}</h4>
+                    <p className="text-[10px] font-black uppercase tracking-widest text-slate-400">
+                      {new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric' }).format(event.start)} • {event.location}
+                    </p>
+                  </div>
+                ))}
+              </div>
+
+              <div className="mt-auto pt-12">
+                <div className="bg-slate-50 p-8 border border-slate-100 italic text-slate-600 text-sm leading-relaxed">
+                  "Your business grows to the extent that you do."
+                  <span className="block mt-4 text-[10px] font-black uppercase tracking-widest not-italic text-slate-400">— KW Education Philosophy</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Month Header */}
+          <div className="flex items-baseline justify-between border-b border-black pb-4 mb-8">
+            <h2 className="text-6xl font-heading font-bold tracking-tighter">
+              {new Intl.DateTimeFormat('en-US', { month: 'long' }).format(currentDate)} <span className="italic font-normal text-slate-300">{currentDate.getFullYear()}</span>
+            </h2>
+            <div className="flex items-center gap-8">
+              <button 
+                onClick={() => setShowFilterModal(true)}
+                className="text-[10px] font-black uppercase tracking-widest text-slate-400 hover:text-black transition-colors"
+              >
+                Filter By Category
+              </button>
+              <button 
+                onClick={() => {
+                  setAdvancedFilters(prev => ({
+                    ...prev,
+                    format: prev.format === 'virtual' ? 'all' : 'virtual'
+                  }));
+                }}
+                className={`text-[10px] font-black uppercase tracking-widest transition-colors ${advancedFilters.format === 'virtual' ? 'text-primary' : 'text-slate-400 hover:text-black'}`}
+              >
+                Virtual Only
+              </button>
+              <div className="flex items-center gap-4 ml-4">
+                <button onClick={() => {
+                  const d = new Date(currentDate);
+                  d.setMonth(d.getMonth() - 1);
+                  setCurrentDate(d);
+                }} className="p-1 hover:text-primary transition-colors">
+                  <span className="material-icons">west</span>
+                </button>
+                <button onClick={() => {
+                  const d = new Date(currentDate);
+                  d.setMonth(d.getMonth() + 1);
+                  setCurrentDate(d);
+                }} className="p-1 hover:text-primary transition-colors">
+                  <span className="material-icons">east</span>
+                </button>
+              </div>
+            </div>
+          </div>
         </div>
       )}
 
-      <div className="flex-1 flex flex-col min-h-0">
+      <div className={`flex-1 flex flex-col min-h-0 ${currentTheme === 'editorial' ? 'bg-white px-4 lg:px-10' : ''}`}>
         {[ViewMode.MONTH, ViewMode.WEEK, ViewMode.DAY].includes(activeView) && (
           <>
-            <div className="px-8 pt-4 flex items-center justify-between text-[10px] font-black uppercase tracking-widest text-slate-400">
-              <div className="flex items-center gap-4">
-                 <span className="flex items-center gap-2">
-                   <span className="w-2 h-2 rounded-full bg-primary"></span> Live Local Training
-                 </span>
-                 <span className="flex items-center gap-2">
-                   <span className="w-2 h-2 rounded-full bg-blue-500"></span> Synced Feeds
-                 </span>
-              </div>
-              {lastSyncedAt && (
-                <div className="flex items-center gap-2">
-                  <span className="material-icons text-xs">history</span>
-                  Last Synced: {lastSyncedAt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+            {!isEditorial && (
+              <div className="px-6 pt-4 flex items-center justify-between text-[10px] font-black uppercase tracking-widest text-slate-400">
+                <div className="flex items-center gap-4">
+                  <span className="flex items-center gap-2">
+                    <span className={`w-2 h-2 rounded-full ${isConnectingFirestore ? 'bg-slate-300' : 'bg-primary'}`}></span> 
+                    {isConnectingFirestore ? 'Connecting to Cloud...' : 'Live Local Training'}
+                  </span>
+                  <span className="flex items-center gap-2">
+                    <span className={`w-2 h-2 rounded-full ${isSyncing ? 'animate-pulse' : ''}`} style={{ backgroundColor: categoryColors[EventCategory.SYNCED] }}></span> 
+                    {isSyncing ? 'Syncing Feeds...' : 'Synced Feeds'}
+                  </span>
                 </div>
-              )}
-            </div>
-            {/* Pass filtered events instead of allEvents */}
+                {lastSyncedAt && (
+                  <div className="flex items-center gap-2">
+                    <span className="material-icons text-xs">history</span>
+                    Cached: {lastSyncedAt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                  </div>
+                )}
+              </div>
+            )}
             <CalendarGrid 
-              events={filteredEvents} 
-              viewMode={activeView}
-              currentDate={currentDate}
-              onDateChange={setCurrentDate}
-              onEventClick={(e) => {
-                setSelectedEvent(e);
-                setIsEditing(false);
-                setShowExportOptions(false);
-              }} 
+              events={filteredEvents} viewMode={activeView} currentDate={currentDate}
+              onDateChange={setCurrentDate} onEventClick={(e) => { setSelectedEvent(e); setIsEditing(false); setShowExportOptions(false); }}
+              categoryColors={categoryColors} onFilterClick={() => setShowFilterModal(true)}
+              currentTheme={currentTheme} user={currentUser}
             />
           </>
         )}
 
-        {activeView === ViewMode.ON_DEMAND && <OnDemandLibrary />}
+        {activeView === ViewMode.ON_DEMAND && <OnDemandLibrary user={currentUser} />}
+        {isAdmin(currentUser) && [ViewMode.ADMIN_SCHEDULE, ViewMode.ADMIN_LIBRARY, ViewMode.ADMIN_FEEDS, ViewMode.ADMIN_MC, ViewMode.ADMIN_USERS, ViewMode.ADMIN_SETTINGS].includes(activeView) && (
+          <AdminDashboard categoryColors={categoryColors} activeTab={activeView.split('_').slice(1).join('_')} user={currentUser} />
+        )}
 
-        {activeView === ViewMode.ADMIN && canViewAdminDashboard(currentUser) && (
-          <AdminDashboard />
+        {currentTheme === 'editorial' && activeView === ViewMode.MONTH && !showMySchedule && (
+          <div className="bg-white py-24">
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-12">
+              {/* Faculty Section */}
+              <div className="xl:col-span-1">
+                <div className="flex items-center gap-4 border-b border-black pb-4 mb-8">
+                  <div className="h-px bg-black flex-1" />
+                  <h3 className="text-[10px] font-black uppercase tracking-[0.3em]">Faculty</h3>
+                </div>
+                <div className="space-y-12">
+                  {instructors.map(instructor => (
+                    <div 
+                      key={instructor.id} 
+                      className="group cursor-pointer"
+                      onClick={() => {
+                        setAdvancedFilters(prev => ({
+                          ...prev,
+                          instructorIds: prev.instructorIds.includes(instructor.id) 
+                            ? prev.instructorIds.filter(id => id !== instructor.id)
+                            : [...prev.instructorIds, instructor.id]
+                        }));
+                      }}
+                    >
+                      <div className={`aspect-[3/4] bg-slate-100 overflow-hidden mb-4 transition-all duration-500 ${advancedFilters.instructorIds.includes(instructor.id) ? 'grayscale-0 ring-2 ring-primary ring-offset-4' : 'grayscale hover:grayscale-0'}`}>
+                        <img src={instructor.avatar} className="w-full h-full object-cover" alt={instructor.name} />
+                      </div>
+                      <h4 className={`text-xl font-heading font-bold italic transition-colors ${advancedFilters.instructorIds.includes(instructor.id) ? 'text-primary' : ''}`}>{instructor.name}</h4>
+                      <p className="text-[10px] font-black uppercase tracking-widest text-slate-400">{instructor.role}</p>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* In Focus Section */}
+              <div className="xl:col-span-2">
+                <div className="flex items-center gap-4 border-b border-black pb-4 mb-8">
+                  <div className="h-px bg-black flex-1" />
+                  <h3 className="text-[10px] font-black uppercase tracking-[0.3em]">In Focus</h3>
+                </div>
+                
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-8 mb-12">
+                  <div className="aspect-video bg-slate-100 overflow-hidden cursor-pointer" onClick={() => focusEvent && setSelectedEvent(focusEvent)}>
+                    <img src={focusEvent?.instructor.avatar || "https://picsum.photos/seed/focus1/600/400"} className="w-full h-full object-cover" alt="" referrerPolicy="no-referrer" />
+                  </div>
+                  <div>
+                    <span className="text-primary text-[10px] font-black uppercase tracking-widest mb-2 block">{focusEvent?.isVirtual ? 'Virtual' : 'In-Person'} Session</span>
+                    <h4 className="text-2xl font-heading font-bold leading-tight mb-4 cursor-pointer hover:text-primary transition-colors" onClick={() => focusEvent && setSelectedEvent(focusEvent)}>
+                      {focusEvent?.title || "Scaling Your Team in a Shifting Market"}
+                    </h4>
+                    <p className="text-sm text-slate-500 mb-6 leading-relaxed">
+                      {focusEvent?.description.slice(0, 100)}... with {focusEvent?.instructor.name}.
+                    </p>
+                    <button 
+                      onClick={() => focusEvent && handleRSVP(focusEvent)}
+                      className="text-[10px] font-black uppercase tracking-widest border-b-2 border-black pb-1 hover:text-primary hover:border-primary transition-all"
+                    >
+                      {focusEvent?.attendees?.includes(currentUser?.id || '') ? 'Attending' : 'Register Session'}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
+                  <div className="text-right flex flex-col justify-center">
+                    <span className="text-primary text-[10px] font-black uppercase tracking-widest mb-2 block">On-Demand</span>
+                    <h4 className="text-2xl font-heading font-bold leading-tight mb-4">The Millionaire Real Estate Mindset</h4>
+                    <p className="text-sm text-slate-500 mb-6 leading-relaxed">The core philosophy that powers the industry's highest earners.</p>
+                    <button 
+                      onClick={() => setActiveView(ViewMode.ON_DEMAND)}
+                      className="text-[10px] font-black uppercase tracking-widest border-b-2 border-black pb-1 hover:text-primary hover:border-primary transition-all self-end"
+                    >
+                      Watch Archive
+                    </button>
+                  </div>
+                  <div className="aspect-video bg-slate-50 flex items-center justify-center border border-slate-100 cursor-pointer hover:bg-slate-100 transition-colors" onClick={() => setActiveView(ViewMode.ON_DEMAND)}>
+                    <span className="material-icons text-slate-200 text-6xl">videocam</span>
+                  </div>
+                </div>
+              </div>
+
+              {/* Sidebar Widgets */}
+              <div className="xl:col-span-1 space-y-12">
+                <div className="bg-primary p-8 text-white relative overflow-hidden group">
+                  <div className="relative z-10">
+                    <h3 className="text-4xl font-heading font-bold italic mb-4 leading-tight">Need Guidance?</h3>
+                    <p className="text-sm text-white/80 mb-8 leading-relaxed">Our educational consultants are available to help you map your journey to mastery.</p>
+                    <button className="w-full border border-white py-4 text-[10px] font-black uppercase tracking-widest hover:bg-white hover:text-primary transition-all">Book Consultation</button>
+                  </div>
+                  <div className="absolute -bottom-10 -right-10 text-white/10 text-9xl font-black italic select-none group-hover:scale-110 transition-transform duration-700">?</div>
+                </div>
+
+                <div className="border border-slate-200 p-8">
+                  <h3 className="text-[10px] font-black uppercase tracking-widest text-slate-400 mb-8 border-b border-slate-100 pb-4">Training Metrics</h3>
+                  <div className="space-y-6">
+                    <div className="flex items-baseline justify-between">
+                      <span className="text-xs font-bold italic text-slate-500">Hours Completed</span>
+                      <span className="text-2xl font-heading font-bold">42.5</span>
+                    </div>
+                    <div className="flex items-baseline justify-between">
+                      <span className="text-xs font-bold italic text-slate-500">Certifications</span>
+                      <span className="text-2xl font-heading font-bold">04</span>
+                    </div>
+                    <div className="flex items-baseline justify-between">
+                      <span className="text-xs font-bold italic text-slate-500">Path to Mastery</span>
+                      <span className="text-2xl font-heading font-bold text-primary">82%</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Footer */}
+        {currentTheme === 'editorial' && (
+          <footer className="bg-white border-t border-slate-100 py-16 mt-20">
+            <div className="grid grid-cols-1 md:grid-cols-4 gap-12">
+              <div className="md:col-span-1">
+                <span className="text-black font-black text-3xl tracking-tighter mb-4 block">KW.</span>
+                <p className="text-[10px] text-slate-400 leading-relaxed max-w-xs">
+                  TrainingConnect is the premier publication and educational portal for real estate excellence. Our mission is to empower professionals through world-class curricula and innovative insights.
+                </p>
+              </div>
+              <div>
+                <h4 className="text-[10px] font-black uppercase tracking-widest mb-6">Departments</h4>
+                <ul className="space-y-3 text-[10px] font-bold text-slate-500 uppercase tracking-widest">
+                  <li className="hover:text-primary cursor-pointer transition-colors">Technology</li>
+                  <li className="hover:text-primary cursor-pointer transition-colors">Luxury Division</li>
+                  <li className="hover:text-primary cursor-pointer transition-colors">Commercial</li>
+                  <li className="hover:text-primary cursor-pointer transition-colors">Expansion</li>
+                </ul>
+              </div>
+              <div>
+                <h4 className="text-[10px] font-black uppercase tracking-widest mb-6">Connect</h4>
+                <ul className="space-y-3 text-[10px] font-bold text-slate-500 uppercase tracking-widest">
+                  <li className="hover:text-primary cursor-pointer transition-colors">Instagram</li>
+                  <li className="hover:text-primary cursor-pointer transition-colors">LinkedIn</li>
+                  <li className="hover:text-primary cursor-pointer transition-colors">Podcast</li>
+                  <li className="hover:text-primary cursor-pointer transition-colors">Support</li>
+                </ul>
+              </div>
+              <div className="text-right">
+                <p className="text-[10px] font-black uppercase tracking-widest text-slate-400 mb-2">© 2024 Keller Williams Reality</p>
+                <p className="text-[10px] font-black uppercase tracking-widest text-primary">All Rights Reserved. The Editorial Edition.</p>
+              </div>
+            </div>
+          </footer>
         )}
       </div>
 
       {selectedEvent && (
         <div className="fixed inset-0 z-[60] flex justify-end">
           <div className="absolute inset-0 bg-kw-black/40 backdrop-blur-sm" onClick={() => setSelectedEvent(null)} />
-          <div className="relative w-full max-w-md bg-white h-full shadow-2xl animate-slide-left p-8 flex flex-col overflow-y-auto">
-            
-            <div className="flex justify-between items-start mb-6">
+          <div className={`relative w-full max-w-md bg-white h-full shadow-2xl animate-slide-left p-8 flex flex-col overflow-y-auto ${isEditorial ? 'border-l border-black' : 'rounded-l-3xl'}`}>
+            <div className="flex justify-between items-start mb-6 shrink-0">
               <div className="flex items-center gap-2">
-                 <span className={`px-3 py-1 rounded text-[10px] font-black uppercase tracking-widest ${selectedEvent.source === 'synced' ? 'bg-blue-100 text-blue-600' : 'bg-primary/10 text-primary'}`}>
+                 <span className={`px-3 py-1 text-[10px] font-black uppercase tracking-widest ${isEditorial ? 'bg-black text-white' : (selectedEvent.source === 'synced' ? 'bg-blue-100 text-blue-600 rounded' : 'bg-primary/10 text-primary rounded')}`}>
                     {selectedEvent.source === 'synced' ? 'External' : 'Local'}
                  </span>
-                 {isEditing && <span className="px-3 py-1 bg-yellow-100 text-yellow-700 rounded text-[10px] font-black uppercase tracking-widest">Editing</span>}
+                 {isEditing && <span className={`px-3 py-1 bg-yellow-100 text-yellow-700 text-[10px] font-black uppercase tracking-widest ${isEditorial ? '' : 'rounded'}`}>Editing</span>}
               </div>
               <div className="flex items-center gap-2">
-                {currentUser?.role === UserRole.ADMIN && selectedEvent.source !== 'synced' && !isEditing && (
-                    <button onClick={startEditing} className="p-2 hover:bg-slate-100 rounded-full transition-all text-slate-400 hover:text-kw-black" title="Edit Event">
+                {isAdmin(currentUser) && selectedEvent.source !== 'synced' && !isEditing && (
+                    <button onClick={() => { setEditForm(selectedEvent); setIsEditing(true); }} className="p-2 hover:bg-slate-100 rounded-full transition-all text-slate-400 hover:text-kw-black" title="Edit">
                         <span className="material-icons">edit</span>
                     </button>
                 )}
@@ -402,177 +836,141 @@ const App: React.FC = () => {
             </div>
 
             {isEditing ? (
-                <div className="space-y-5 animate-in fade-in duration-300">
+                <div className="space-y-5">
                     <div>
                         <label className="block text-[10px] font-black uppercase text-slate-400 mb-1 tracking-widest">Title</label>
-                        <input 
-                            type="text" 
-                            value={editForm.title} 
-                            onChange={e => setEditForm({...editForm, title: e.target.value})}
-                            className="w-full bg-slate-50 border-none rounded-xl px-4 py-3 font-bold text-sm focus:ring-2 focus:ring-primary/40 outline-none"
-                        />
+                        <input type="text" value={editForm.title} onChange={e => setEditForm({...editForm, title: e.target.value})} className={`w-full bg-slate-50 border-none px-4 py-3 font-bold text-sm outline-none ${isEditorial ? '' : 'rounded-xl'}`} />
                     </div>
-                    
                     <div className="grid grid-cols-2 gap-4">
                         <div>
                             <label className="block text-[10px] font-black uppercase text-slate-400 mb-1 tracking-widest">Start</label>
-                            <input 
-                                type="datetime-local" 
-                                value={editForm.start ? toLocalISO(new Date(editForm.start)) : ''}
-                                onChange={e => setEditForm({...editForm, start: new Date(e.target.value)})}
-                                className="w-full bg-slate-50 border-none rounded-xl px-3 py-3 font-bold text-xs focus:ring-2 focus:ring-primary/40 outline-none"
-                            />
+                            <input type="datetime-local" value={editForm.start ? toLocalISO(new Date(editForm.start)) : ''} onChange={e => setEditForm({...editForm, start: new Date(e.target.value)})} className={`w-full bg-slate-50 border-none px-3 py-3 font-bold text-xs outline-none ${isEditorial ? '' : 'rounded-xl'}`} />
                         </div>
                         <div>
                             <label className="block text-[10px] font-black uppercase text-slate-400 mb-1 tracking-widest">End</label>
-                            <input 
-                                type="datetime-local" 
-                                value={editForm.end ? toLocalISO(new Date(editForm.end)) : ''}
-                                onChange={e => setEditForm({...editForm, end: new Date(e.target.value)})}
-                                className="w-full bg-slate-50 border-none rounded-xl px-3 py-3 font-bold text-xs focus:ring-2 focus:ring-primary/40 outline-none"
-                            />
+                            <input type="datetime-local" value={editForm.end ? toLocalISO(new Date(editForm.end)) : ''} onChange={e => setEditForm({...editForm, end: new Date(e.target.value)})} className={`w-full bg-slate-50 border-none px-3 py-3 font-bold text-xs outline-none ${isEditorial ? '' : 'rounded-xl'}`} />
                         </div>
                     </div>
-
-                    <div className="grid grid-cols-2 gap-4">
-                        <div>
-                           <label className="block text-[10px] font-black uppercase text-slate-400 mb-1 tracking-widest">Category</label>
-                           <select 
-                             value={editForm.category}
-                             onChange={e => setEditForm({...editForm, category: e.target.value as EventCategory})}
-                             className="w-full bg-slate-50 border-none rounded-xl px-3 py-3 font-bold text-xs focus:ring-2 focus:ring-primary/40 outline-none"
-                           >
-                              {Object.values(EventCategory).filter(c => c !== EventCategory.SYNCED).map(cat => <option key={cat} value={cat}>{cat}</option>)}
-                           </select>
-                        </div>
-                        <div>
-                           <label className="block text-[10px] font-black uppercase text-slate-400 mb-1 tracking-widest">Instructor</label>
-                           <select 
-                             value={editForm.instructor?.id}
-                             onChange={e => setEditForm({...editForm, instructor: INSTRUCTORS.find(i => i.id === e.target.value)})}
-                             className="w-full bg-slate-50 border-none rounded-xl px-3 py-3 font-bold text-xs focus:ring-2 focus:ring-primary/40 outline-none"
-                           >
-                              {INSTRUCTORS.map(i => <option key={i.id} value={i.id}>{i.name}</option>)}
-                           </select>
-                        </div>
-                    </div>
-
                     <div>
                         <label className="block text-[10px] font-black uppercase text-slate-400 mb-1 tracking-widest">Location</label>
-                        <input 
-                            type="text" 
-                            value={editForm.location} 
-                            onChange={e => setEditForm({...editForm, location: e.target.value})}
-                            className="w-full bg-slate-50 border-none rounded-xl px-4 py-3 font-bold text-sm focus:ring-2 focus:ring-primary/40 outline-none"
-                        />
+                        <input type="text" value={editForm.location} onChange={e => setEditForm({...editForm, location: e.target.value})} className={`w-full bg-slate-50 border-none px-4 py-3 font-bold text-sm outline-none ${isEditorial ? '' : 'rounded-xl'}`} />
                     </div>
-                    
                     <div>
-                        <label className="block text-[10px] font-black uppercase text-slate-400 mb-1 tracking-widest">Description</label>
-                        <textarea 
-                            rows={4}
-                            value={editForm.description} 
-                            onChange={e => setEditForm({...editForm, description: e.target.value})}
-                            className="w-full bg-slate-50 border-none rounded-xl px-4 py-3 font-medium text-sm focus:ring-2 focus:ring-primary/40 outline-none"
-                        />
+                        <label className="block text-[10px] font-black uppercase text-slate-400 mb-1 tracking-widest">Capacity (0 for unlimited)</label>
+                        <input type="number" value={editForm.capacity || 0} onChange={e => setEditForm({...editForm, capacity: parseInt(e.target.value) || 0})} className={`w-full bg-slate-50 border-none px-4 py-3 font-bold text-sm outline-none ${isEditorial ? '' : 'rounded-xl'}`} />
                     </div>
-
+                    <div>
+                        <label className="block text-[10px] font-black uppercase text-slate-400 mb-1 tracking-widest">Thumbnail</label>
+                        <div className="flex items-center gap-4">
+                          {editForm.thumbnail && (
+                            <img src={editForm.thumbnail} className="w-16 h-16 object-cover rounded-lg border border-slate-200" alt="Thumbnail" />
+                          )}
+                          <input 
+                            type="file" 
+                            accept="image/*"
+                            onChange={async (e) => {
+                              const file = e.target.files?.[0];
+                              if (file) {
+                                try {
+                                  const url = await uploadThumbnail(editForm.id || 'temp', file, 'event');
+                                  setEditForm({...editForm, thumbnail: url});
+                                } catch (err) {
+                                  console.error('Thumbnail upload failed', err);
+                                }
+                              }
+                            }}
+                            className="text-xs font-bold text-slate-500 file:mr-4 file:py-2 file:px-4 file:rounded-full file:border-0 file:text-xs file:font-black file:bg-primary/10 file:text-primary hover:file:bg-primary/20"
+                          />
+                        </div>
+                    </div>
                     <div className="flex gap-3 pt-4">
-                        <button onClick={handleSaveEdit} className="flex-1 bg-primary text-white py-3 rounded-xl font-black uppercase tracking-widest text-xs hover:bg-red-600 transition-colors">Save Changes</button>
-                        <button onClick={() => setIsEditing(false)} className="px-6 bg-slate-100 text-slate-600 py-3 rounded-xl font-bold text-xs uppercase tracking-widest hover:bg-slate-200 transition-colors">Cancel</button>
+                        <button onClick={handleSaveEdit} className={`flex-1 bg-primary text-white py-3 font-black uppercase tracking-widest text-xs ${isEditorial ? '' : 'rounded-xl'}`}>Save</button>
+                        <button onClick={() => setIsEditing(false)} className={`px-6 bg-slate-100 text-slate-600 py-3 font-bold text-xs uppercase tracking-widest ${isEditorial ? '' : 'rounded-xl'}`}>Cancel</button>
                     </div>
-
-                    <div className="pt-4 border-t border-slate-100 mt-4 text-center">
-                        <button onClick={handleDeleteEvent} className="text-red-400 text-xs font-bold hover:text-red-600 uppercase tracking-widest flex items-center justify-center gap-2 mx-auto">
-                            <span className="material-icons text-sm">delete_forever</span> Delete Event
-                        </button>
-                    </div>
+                    <button onClick={handleDeleteEvent} className="text-red-400 text-xs font-bold uppercase tracking-widest flex items-center justify-center gap-2 mx-auto pt-4">
+                        <span className="material-icons text-sm">delete</span> Delete
+                    </button>
                 </div>
             ) : (
                 <div className="animate-in fade-in duration-300">
                     <div className="mb-8">
-                    <h2 className="text-3xl font-black tracking-tight text-kw-black mb-2">{selectedEvent.title}</h2>
-                    <div className="flex items-center gap-3">
-                        <span className={`w-3 h-3 rounded-full shadow-sm ${selectedEvent.source === 'synced' ? 'bg-blue-400' : 'bg-primary'}`}></span>
+                      {selectedEvent.thumbnail && (
+                        <div className={`w-full h-48 mb-6 overflow-hidden ${isEditorial ? 'border border-black' : 'rounded-3xl shadow-lg'}`}>
+                          <img src={selectedEvent.thumbnail} className="w-full h-full object-cover" alt="Event Thumbnail" />
+                        </div>
+                      )}
+                      <h2 className={`text-3xl font-heading font-black tracking-tight mb-2 leading-tight ${isEditorial ? 'italic' : 'text-kw-black'}`} style={{ color: !isEditorial && selectedEvent.category !== EventCategory.SYNCED ? categoryColors[selectedEvent.category] : undefined }}>{selectedEvent.title}</h2>
+                      <div className="flex items-center gap-3">
+                        <span className={`w-3 h-3 shadow-sm ${isEditorial ? '' : 'rounded-full'}`} style={{ backgroundColor: categoryColors[selectedEvent.category] || categoryColors[EventCategory.SYNCED] }}></span>
                         <span className="text-sm font-bold text-slate-500">{selectedEvent.category}</span>
-                    </div>
+                      </div>
                     </div>
 
-                    <div className="flex items-center gap-4 mb-8 p-4 bg-slate-50 rounded-2xl border border-primary/5">
-                    <div className="w-14 h-14 rounded-full overflow-hidden border-2 border-white shadow-md">
+                    <div className={`flex items-center gap-4 mb-8 p-4 bg-slate-50 border ${isEditorial ? 'border-black' : 'rounded-2xl border-primary/5'}`}>
+                      <div className={`w-14 h-14 overflow-hidden border-2 border-white shadow-md shrink-0 ${isEditorial ? '' : 'rounded-full'}`}>
                         <img src={selectedEvent.instructor.avatar} className="w-full h-full object-cover" alt="Instructor" />
-                    </div>
-                    <div>
+                      </div>
+                      <div>
                         <p className="text-lg font-bold">{selectedEvent.instructor.name}</p>
                         <p className="text-xs text-slate-500 font-medium italic">{selectedEvent.instructor.role}</p>
-                    </div>
+                      </div>
                     </div>
 
                     <div className="space-y-6 mb-12">
-                    <div className="flex items-start gap-4">
-                        <div className="p-3 bg-slate-100 rounded-xl text-slate-500"><span className="material-icons">schedule</span></div>
+                      <div className="flex items-start gap-4">
+                        <div className={`p-3 flex items-center justify-center shrink-0 ${isEditorial ? 'bg-black text-white' : 'bg-slate-100 rounded-xl text-slate-500'}`}><span className="material-icons">schedule</span></div>
                         <div>
-                        <p className="text-[10px] font-black uppercase text-slate-400 tracking-widest mb-1">Date & Time</p>
-                        <p className="text-sm font-bold">{new Intl.DateTimeFormat('en-US', { weekday: 'long', month: 'long', day: 'numeric' }).format(selectedEvent.start)}</p>
-                        <p className="text-sm font-medium text-slate-500">
-                            {new Intl.DateTimeFormat('en-US', { hour: 'numeric', minute: '2-digit' }).format(selectedEvent.start)} - 
-                            {new Intl.DateTimeFormat('en-US', { hour: 'numeric', minute: '2-digit' }).format(selectedEvent.end)}
-                        </p>
+                          <p className="text-sm font-bold">{new Intl.DateTimeFormat('en-US', { weekday: 'long', month: 'long', day: 'numeric' }).format(selectedEvent.start)}</p>
+                          <p className="text-sm font-medium text-slate-500">{new Intl.DateTimeFormat('en-US', { hour: 'numeric', minute: '2-digit' }).format(selectedEvent.start)} - {new Intl.DateTimeFormat('en-US', { hour: 'numeric', minute: '2-digit' }).format(selectedEvent.end)}</p>
                         </div>
+                      </div>
+                      <div className="flex items-start gap-4">
+                        <div className={`p-3 flex items-center justify-center shrink-0 ${isEditorial ? 'bg-black text-white' : 'bg-slate-100 rounded-xl text-slate-500'}`}><span className="material-icons">location_on</span></div>
+                        <p className="text-sm font-bold break-all">{selectedEvent.location}</p>
+                      </div>
+                      <div className="flex items-start gap-4">
+                        <div className={`p-3 flex items-center justify-center shrink-0 ${isEditorial ? 'bg-black text-white' : 'bg-slate-100 rounded-xl text-slate-500'}`}><span className="material-icons">description</span></div>
+                        <div className="w-full text-sm font-medium text-slate-600 leading-relaxed whitespace-pre-wrap">{renderDescriptionWithLinks(selectedEvent.description)}</div>
+                      </div>
+                      <div className="flex items-start gap-4">
+                        <div className={`p-3 flex items-center justify-center shrink-0 ${isEditorial ? 'bg-black text-white' : 'bg-slate-100 rounded-xl text-slate-500'}`}><span className="material-icons">group</span></div>
+                        <div className="w-full text-sm font-medium text-slate-600 leading-relaxed">
+                          {selectedEvent.attendees?.length || 0} {selectedEvent.capacity ? `/ ${selectedEvent.capacity}` : ''} Attending
+                        </div>
+                      </div>
                     </div>
 
-                    <div className="flex items-start gap-4">
-                        <div className="p-3 bg-slate-100 rounded-xl text-slate-500">
-                        <span className="material-icons">{selectedEvent.isVirtual ? 'videocam' : 'location_on'}</span>
-                        </div>
-                        <div>
-                        <p className="text-[10px] font-black uppercase text-slate-400 tracking-widest mb-1">Location</p>
-                        <p className="text-sm font-bold">{selectedEvent.location}</p>
-                        </div>
-                    </div>
-
-                    <div className="flex items-start gap-4">
-                        <div className="p-3 bg-slate-100 rounded-xl text-slate-500"><span className="material-icons">description</span></div>
-                        <div>
-                        <p className="text-[10px] font-black uppercase text-slate-400 tracking-widest mb-1">Description</p>
-                        <p className="text-sm font-medium text-slate-600 leading-relaxed">{selectedEvent.description}</p>
-                        </div>
-                    </div>
-                    </div>
-
-                    {selectedEvent.source === 'synced' && (
-                    <div className="mb-8 p-4 bg-blue-50 border border-blue-100 rounded-2xl flex items-center gap-3">
-                        <span className="material-icons text-blue-500">info</span>
-                        <p className="text-[10px] font-bold text-blue-800">This event is read-only. Changes must be made in the source calendar.</p>
-                    </div>
-                    )}
-
-                    <div className="mt-auto relative">
-                    <div className="grid grid-cols-2 gap-4">
-                        <button className="py-4 bg-primary text-white rounded-2xl font-black text-xs uppercase tracking-[0.2em] shadow-lg hover:bg-primary/90 transition-all">
-                        RSVP Now
-                        </button>
-                        <div className="relative">
-                        <button 
-                            onClick={() => setShowExportOptions(!showExportOptions)}
-                            className="w-full py-4 bg-kw-black text-white rounded-2xl font-black text-xs uppercase tracking-[0.2em] shadow-lg hover:bg-black transition-all flex items-center justify-center gap-2"
-                        >
-                            Export <span className="material-icons text-sm">{showExportOptions ? 'expand_more' : 'expand_less'}</span>
-                        </button>
-                        {showExportOptions && (
-                            <div className="absolute bottom-full left-0 right-0 mb-4 bg-white rounded-2xl shadow-2xl border border-slate-100 overflow-hidden z-10 animate-in slide-in-from-bottom-2">
-                            <div className="p-2 space-y-1">
-                                <a href={generateGoogleCalendarUrl(selectedEvent)} target="_blank" rel="noopener noreferrer" className="flex items-center gap-3 p-3 hover:bg-slate-50 rounded-xl text-xs font-bold text-slate-700">
-                                <img src="https://cdn-icons-png.flaticon.com/512/2991/2991148.png" className="w-4 h-4" alt="" /> Google Calendar
-                                </a>
-                                <button onClick={() => downloadIcsFile(selectedEvent)} className="w-full flex items-center gap-3 p-3 hover:bg-slate-50 rounded-xl text-xs font-bold text-slate-700">
-                                <span className="material-icons text-slate-400 text-base">download</span> iCal / Apple
-                                </button>
-                            </div>
-                            </div>
+                    <div className="mt-auto pt-6 flex flex-col gap-4">
+                        {(!currentUser || !selectedEvent.attendees?.includes(currentUser.id)) && selectedEvent.capacity && selectedEvent.capacity > 0 && (selectedEvent.attendees?.length || 0) >= selectedEvent.capacity ? (
+                          <div className={`w-full py-4 bg-slate-100 text-slate-400 font-black text-xs uppercase tracking-widest flex items-center justify-center gap-2 ${isEditorial ? '' : 'rounded-2xl'}`}>
+                            <span className="material-icons text-sm">block</span>
+                            Session Full
+                          </div>
+                        ) : (
+                          <button 
+                            onClick={() => handleRSVP()} 
+                            className={`w-full py-4 font-black text-xs uppercase tracking-widest flex items-center justify-center gap-2 transition-all ${
+                              currentUser && selectedEvent.attendees?.includes(currentUser.id)
+                                ? 'bg-green-100 text-green-700 border border-green-200 hover:bg-red-50 hover:text-red-600 hover:border-red-200 group'
+                                : 'bg-primary text-white hover:bg-red-700'
+                            } ${isEditorial ? '' : 'rounded-2xl'}`}
+                          >
+                            <span className="material-icons text-sm">
+                              {currentUser && selectedEvent.attendees?.includes(currentUser.id) ? 'check_circle' : 'event_available'}
+                            </span>
+                            {currentUser && selectedEvent.attendees?.includes(currentUser.id) 
+                              ? <><span className="group-hover:hidden">Attending</span><span className="hidden group-hover:inline">Cancel RSVP</span></> 
+                              : 'RSVP Now'}
+                          </button>
                         )}
+                        <div className="flex gap-4">
+                          {selectedEvent.registrationLink && (
+                              <a href={selectedEvent.registrationLink} target="_blank" rel="noopener noreferrer" className={`flex-1 py-4 bg-slate-100 text-slate-700 hover:bg-slate-200 font-black text-xs uppercase tracking-widest text-center ${isEditorial ? '' : 'rounded-2xl'}`}>Join Session</a>
+                          )}
+                          <button onClick={() => downloadIcsFile(selectedEvent)} className={`flex-1 py-4 bg-kw-black text-white hover:bg-black font-black text-xs uppercase tracking-widest flex items-center justify-center gap-2 ${isEditorial ? '' : 'rounded-2xl'}`}>
+                             <span className="material-icons text-sm">download</span> Save to iCal
+                          </button>
                         </div>
-                    </div>
                     </div>
                 </div>
             )}

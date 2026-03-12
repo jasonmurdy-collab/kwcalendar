@@ -25,19 +25,28 @@ export const generateOutlookWebUrl = (event: TrainingEvent) => {
 };
 
 export const downloadIcsFile = (event: TrainingEvent) => {
+  // Generate required DTSTAMP (when the file was created)
+  const dtstamp = new Date().toISOString().replace(/-|:|\.\d+/g, '');
+  
+  // Use the existing event ID for the UID if it looks like one, or fallback to a timestamp-based ID to prevent duplicates.
+  // Ideally, use the UID from the source feed if available, but event.id is a decent proxy.
+  const uid = event.id || `${Date.now()}@kwtrainingconnect.com`;
+
   const icsContent = [
     'BEGIN:VCALENDAR',
     'VERSION:2.0',
     'PRODID:-//KW TrainingConnect//NONSGML v1.0//EN',
     'BEGIN:VEVENT',
+    `UID:${uid}`,
+    `DTSTAMP:${dtstamp}`,
     `DTSTART:${formatCalendarDate(event.start)}`,
     `DTEND:${formatCalendarDate(event.end)}`,
     `SUMMARY:${event.title}`,
-    `DESCRIPTION:${event.description.replace(/\n/g, '\\n')}`,
+    `DESCRIPTION:${(event.description || '').replace(/\n/g, '\\n')}`,
     `LOCATION:${event.location}`,
     'END:VEVENT',
     'END:VCALENDAR'
-  ].join('\n');
+  ].join('\r\n'); // FIXED: RFC 5545 requires CRLF line endings
 
   const blob = new Blob([icsContent], { type: 'text/calendar;charset=utf-8' });
   const link = document.createElement('a');

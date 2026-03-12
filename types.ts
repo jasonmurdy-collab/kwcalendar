@@ -6,12 +6,14 @@ export enum EventCategory {
   COMMERCIAL = 'Commercial',
   OFFICE_MEETING = 'Office Meeting',
   NETWORKING = 'Networking',
+  MASTERY = 'Mastery',
   SYNCED = 'Synced'
 }
 
 export enum UserRole {
-  GUEST = 'guest',
-  ADMIN = 'admin'
+  AGENT = 'agent',
+  MC_ADMIN = 'mc_admin',
+  SUPER_ADMIN = 'super_admin'
 }
 
 export interface User {
@@ -20,6 +22,7 @@ export interface User {
   email: string;
   role: UserRole;
   avatar?: string;
+  marketCenterId?: string;
 }
 
 export interface Instructor {
@@ -35,6 +38,10 @@ export interface MarketCenter {
   name: string;   // e.g. "KW Advantage"
   location: string;
   logo: string;
+  description?: string;
+  website?: string;
+  phone?: string;
+  email?: string;
 }
 
 export interface TrainingEvent {
@@ -50,6 +57,10 @@ export interface TrainingEvent {
   registrationLink?: string;
   source?: 'local' | 'synced';
   feedId?: string;
+  attendees?: string[];
+  capacity?: number;
+  marketCenterId?: string; // Links event to a specific MC
+  thumbnail?: string;
 }
 
 export interface ResourceLink {
@@ -67,6 +78,7 @@ export interface OnDemandSession {
   category: string;
   date: string;
   resources?: ResourceLink[];
+  marketCenterId?: string; // Links session to a specific MC
 }
 
 export enum ViewMode {
@@ -74,7 +86,13 @@ export enum ViewMode {
   WEEK = 'week',
   DAY = 'day',
   ON_DEMAND = 'on_demand',
-  ADMIN = 'admin'
+  // Admin Views
+  ADMIN_SCHEDULE = 'admin_schedule',
+  ADMIN_LIBRARY = 'admin_library',
+  ADMIN_FEEDS = 'admin_feeds',
+  ADMIN_MC = 'admin_market_centers',
+  ADMIN_USERS = 'admin_users',
+  ADMIN_SETTINGS = 'admin_settings'
 }
 
 export interface CalendarFeed {
@@ -83,4 +101,15 @@ export interface CalendarFeed {
   url: string;
   status: 'active' | 'syncing' | 'error';
   lastSync: string;
+}
+
+export interface SystemSettings {
+  categoryColors: Record<string, string>;
+  currentThemeId?: 'modern' | 'editorial';
+}
+
+export interface FilterState {
+  instructorIds: string[];
+  marketCenterIds: string[];
+  format: 'all' | 'virtual' | 'in-person';
 }
